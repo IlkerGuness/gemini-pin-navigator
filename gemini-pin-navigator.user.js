@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Pin Navigator
 // @namespace    https://github.com/IlkerGuness/gemini-pin-navigator
-// @version      6.0.0
-// @description  📍 Pin button anchored to the stable Gemini logo header. Full per-conversation pin system with color picker, labels, sidebar minimap, and smooth teleport.
+// @version      6.1.3
+// @description  📍 Floating sticky PIN button (bottom-right). Full per-conversation pin system with color picker, labels, sidebar minimap, and smooth teleport.
 // @author       ZOGOLDER & Claude & Gemini
 // @match        https://gemini.google.com/*
 // @updateURL    https://github.com/IlkerGuness/gemini-pin-navigator/raw/refs/heads/main/gemini-pin-navigator.user.js
@@ -16,58 +16,43 @@
 'use strict';
 
 /* ══════════════════════════════════════════════════════════════════════
-   GEMINI PIN NAVIGATOR  v6 — HEADER ANCHOR EDITION
+   GEMINI PIN NAVIGATOR  v6.1 — FLOATING BUTTON EDITION
    ══════════════════════════════════════════════════════════════════════
 
-   ANCHOR STRATEGY
+   CHANGE FROM v6:
    ───────────────────────────────────────────────────────────────────
-   We target the Gemini logo span:
-       <span class="bard-text" data-test-id="bard-text">Gemini</span>
+   The PIN button is now a FIXED floating element anchored to the
+   bottom-right corner of the viewport (position: fixed). It is no
+   longer injected next to the Gemini logo span, so it is completely
+   immune to any Gemini HTML structure changes.
 
-   The button is inserted as the next sibling of that span inside its
-   parent container — i.e. immediately to the right of the word
-   "Gemini" in the top-left header.
-
-   Why this is the safest anchor on the page:
-   • It is rendered at app boot and never torn down during a session.
-   • It sits outside every flex column that Gemini rebuilds on each
-     keystroke or generation event.
-   • It is not affected by fullscreen mode, max-width plugins, or any
-     of the Beauty Night CSS overrides.
-
-   RESILIENCE
-   ───────────────────────────────────────────────────────────────────
-   A MutationObserver watches document.body. If Gemini ever removes
-   the button's parent (e.g. on a hard internal navigation that
-   re-mounts the header), the observer fires, finds the anchor again,
-   and re-injects in < 300 ms. Debounced to avoid thrashing.
-
-   FALLBACK SELECTOR CHAIN  (in priority order)
-   ───────────────────────────────────────────────────────────────────
-   1. [data-test-id="bard-text"]          ← primary, most future-proof
-   2. span.bard-text                      ← class fallback
-   3. [aria-label="Gemini"] parent span   ← aria fallback
-   4. header span, nav span               ← structural fallback
-   The first match that exists is used. If none exist yet the observer
-   will keep retrying until the header renders.
-
-   PIN SYSTEM  (identical to v5)
-   ───────────────────────────────────────────────────────────────────
-   • Click button → color picker → 6-char label → pin stamped on last
-     Gemini response element via data-gpn6-id attribute.
-   • Right sidebar minimap: colored tiles, click = smooth scroll + flash.
-   • Pins stored per-conversation in GM_setValue.
-   • Teleport falls back to saved scrollY if element is re-rendered.
-   • SPA navigation detected via pushState patch + polling.
+   The MutationObserver still watches for the button being removed from
+   the DOM (e.g. if something clears document.body) and re-injects it,
+   but anchor-selector failures are gone entirely.
 
    ══════════════════════════════════════════════════════════════════════ */
 
 /* ── CONFIG ─────────────────────────────────────────────────────────── */
 const CFG = Object.freeze({
-  COLORS   : ['#FF5252', '#FFEB3B', '#4CAF50', '#2196F3', '#E040FB', '#FF7043', '#00BCD4'],
-  MAX_NOTE : 10,
+  COLORS   : [
+    '#D00000',
+    '#FFBA08',
+    '#CBFF8C',
+    '#8FE388',
+    '#1B998B',
+    '#3185FC',
+    '#5D2E8C',
+    '#46237A',
+    '#FF7B9C',
+    '#FF9B85',
+    '#FF6700',
+    '#02020A',
+    '#705D56',
+    '#F4F1DE',
+  ],
+  MAX_NOTE : 40,
   FLASH_MS : 2000,
-  INIT_MS  : 900,    // ms after DOMContentLoaded before first mount attempt
+  INIT_MS  : 400,    // ms after DOMContentLoaded before first mount attempt (shorter — no anchor needed)
   RETRY_MS : 400,    // debounce for MutationObserver re-injection
   NAV_MS   : 1000,   // ms after SPA nav before reloading pins
   POLL_MS  : 700,    // URL polling interval
@@ -80,16 +65,6 @@ const CFG = Object.freeze({
 
   // GM storage keys
   SK_PINS  : c => `gpn6::pins::${c}`,
-
-  // Anchor selectors in priority order
-  ANCHOR_SELECTORS: [
-    '[data-test-id="bard-text"]',   // primary
-    'span.bard-text',               // class fallback
-    '.app-header span[class*="bard"]',
-    'header [class*="bard-text"]',
-    'nav [class*="wordmark"]',
-    'nav span[class*="title"]',
-  ],
 });
 
 /* ── LOGGER ─────────────────────────────────────────────────────────── */
@@ -100,12 +75,12 @@ const L = {
 
 /* ── STATE ──────────────────────────────────────────────────────────── */
 const S = {
-  cid      : null,   // current conversation ID
-  pins     : [],     // pin objects for current conversation
-  poll     : null,   // SPA interval handle
-  observer : null,   // MutationObserver handle
-  debounce : null,   // observer debounce timer
-  syncing  : false,  // is syncPins() in progress?
+  cid      : null,
+  pins     : [],
+  poll     : null,
+  observer : null,
+  debounce : null,
+  syncing  : false,
 };
 
 /* ── STORAGE ────────────────────────────────────────────────────────── */
@@ -121,46 +96,18 @@ const convId = () => { const m = location.pathname.match(/\/(?:app|chat)\/([a-zA
 const uid    = () => `gpn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 /* ══════════════════════════════════════════════════════════════════════
-   FIND THE HEADER ANCHOR SPAN
-   Returns the first matching element from CFG.ANCHOR_SELECTORS, or null.
-   ══════════════════════════════════════════════════════════════════════ */
-function findAnchor() {
-  for (const sel of CFG.ANCHOR_SELECTORS) {
-    const el = $(sel);
-    if (el) { L.log('Anchor found via:', sel); return el; }
-  }
-  return null;
-}
-
-/* ══════════════════════════════════════════════════════════════════════
    INJECT THE PIN BUTTON  (idempotent — safe to call multiple times)
+   Now purely fixed-position — no anchor element needed.
    ══════════════════════════════════════════════════════════════════════ */
 function mountBtn() {
-  // Already in DOM?
   if ($('#gpn6-btn')) return;
 
-  const anchor = findAnchor();
-  if (!anchor) {
-    L.warn('Header anchor not found yet — observer will retry.');
-    return;
-  }
-
-  /* ── Build the button ── */
   const btn = document.createElement('button');
   btn.id          = 'gpn6-btn';
   btn.type        = 'button';
   btn.title       = 'Pin last Gemini response (Gemini Pin Navigator)';
   btn.textContent = '📍 PIN';
 
-  /* ── Block ALL upward propagation ──────────────────────────────────────
-     The Gemini logo is wrapped in an <a href="/app"> link. Without
-     suppression on BOTH events the browser fires:
-       mousedown → mouseup → click → <a> navigates to gemini.google.com/app
-
-     Fix: intercept in CAPTURE phase so we fire before any ancestor listener.
-     • mousedown capture — kills Gemini's own mousedown handlers upstream.
-     • click     capture — kills the <a> navigation; we trigger our action here
-                           (once, after the full press cycle, the correct moment).  */
   btn.addEventListener('mousedown', e => {
     e.stopImmediatePropagation();
     e.preventDefault();
@@ -172,24 +119,20 @@ function mountBtn() {
     pinLastResponse();
   }, true);
 
-  /* ── Insert immediately AFTER the anchor span ──
-     anchor.after() is the cleanest DOM API for "right of this element".
-     We do NOT wrap or modify the anchor itself.                        */
-  anchor.after(btn);
+  // Append directly to body — no anchor needed
+  document.body.appendChild(btn);
 
   updateBtnLabel();
-  L.log('Pin button injected into header.');
+  L.log('Floating PIN button injected.');
 }
 
 /* ── Update button label to show pin count ── */
 function updateBtnLabel() {
   const btn = $('#gpn6-btn');
   if (!btn) return;
-  // Clear all children safely — no innerHTML
   while (btn.firstChild) btn.removeChild(btn.firstChild);
 
-  const icon = document.createTextNode('📍 PIN');
-  btn.appendChild(icon);
+  btn.appendChild(document.createTextNode('📍 PIN'));
 
   const n = S.pins.length;
   if (n > 0) {
@@ -202,8 +145,6 @@ function updateBtnLabel() {
 
 /* ══════════════════════════════════════════════════════════════════════
    MUTATION OBSERVER
-   Watches for DOM changes. If the button disappears (Gemini re-mounts
-   its header), we re-inject after a short debounce.
    ══════════════════════════════════════════════════════════════════════ */
 function startObserver() {
   if (S.observer) S.observer.disconnect();
@@ -232,52 +173,46 @@ function injectStyles() {
   s.textContent = `
 
   /* ╔═════════════════════════════════════════════╗
-     ║  PIN BUTTON  — sits in the header           ║
-     ╚═════════════════════════════════════════════╝
-     • display:inline-flex so it flows naturally inside
-       the header's flex row without pushing content.
-     • No position:fixed — it rides with the header.
-     • z-index still set so it's never obscured.      */
+     ║  PIN BUTTON  — fixed floating, bottom-right ║
+     ╚═════════════════════════════════════════════╝ */
   #gpn6-btn {
+    position       : fixed !important;
+    bottom         : 24px !important;
+    right          : 130px !important;   /* leaves room for the sidebar */
+    z-index        : ${CFG.Z_BTN} !important;
     display        : inline-flex !important;
     align-items    : center !important;
     justify-content: center !important;
-    gap            : 4px !important;
-    height         : 28px !important;
-    padding        : 0 10px !important;
-    margin-left    : 10px !important;
-    border-radius  : 14px !important;
-    border         : 1px solid rgba(139,128,249,.45) !important;
-    background     : rgba(14,12,22,.80) !important;
+    gap            : 6px !important;
+    height         : 44px !important;
+    padding        : 0 18px !important;
+    border-radius  : 22px !important;
+    border         : 1px solid rgba(139,128,249,.55) !important;
+    background     : rgba(14,12,22,.92) !important;
     color          : #c8c4ff !important;
-    font           : 600 12px/1 'Google Sans', system-ui, sans-serif !important;
-    letter-spacing : .03em !important;
+    font           : 700 13px/1 'Google Sans', system-ui, sans-serif !important;
+    letter-spacing : .04em !important;
     white-space    : nowrap !important;
     cursor         : pointer !important;
     user-select    : none !important;
     pointer-events : all !important;
-    vertical-align : middle !important;
-    position       : relative !important;
-    z-index        : ${CFG.Z_BTN} !important;
-    backdrop-filter: blur(10px) saturate(130%) !important;
-    -webkit-backdrop-filter: blur(10px) saturate(130%) !important;
-    box-shadow     : 0 1px 8px rgba(0,0,0,.40),
-                     0 0 0 1px rgba(139,128,249,.18) inset !important;
-    transition     : background .17s, box-shadow .17s, transform .11s !important;
+    backdrop-filter: blur(14px) saturate(140%) !important;
+    -webkit-backdrop-filter: blur(14px) saturate(140%) !important;
+    box-shadow     : 0 4px 24px rgba(0,0,0,.55),
+                     0 0 0 1px rgba(139,128,249,.22) inset !important;
+    transition     : background .17s, box-shadow .17s, transform .13s !important;
     outline        : none !important;
     -webkit-tap-highlight-color: transparent !important;
-    /* Prevent Gemini's header CSS from collapsing the button */
     flex-shrink    : 0 !important;
-    overflow       : visible !important;
   }
   #gpn6-btn:hover {
-    background  : rgba(139,128,249,.22) !important;
-    box-shadow  : 0 0 0 1.5px rgba(139,128,249,.65),
-                  0 3px 14px rgba(0,0,0,.50) !important;
-    transform   : translateY(-1px) !important;
+    background  : rgba(139,128,249,.28) !important;
+    box-shadow  : 0 0 0 2px rgba(139,128,249,.75),
+                  0 6px 28px rgba(0,0,0,.60) !important;
+    transform   : translateY(-2px) !important;
   }
   #gpn6-btn:active {
-    transform: scale(.96) !important;
+    transform: scale(.95) !important;
   }
 
   /* Pin count badge */
@@ -285,12 +220,12 @@ function injectStyles() {
     display        : inline-flex !important;
     align-items    : center !important;
     justify-content: center !important;
-    min-width      : 16px !important;
-    height         : 16px !important;
-    padding        : 0 3px !important;
-    background     : rgba(139,128,249,.38) !important;
-    border-radius  : 8px !important;
-    font-size      : 9.5px !important;
+    min-width      : 18px !important;
+    height         : 18px !important;
+    padding        : 0 4px !important;
+    background     : rgba(139,128,249,.42) !important;
+    border-radius  : 9px !important;
+    font-size      : 10px !important;
     font-weight    : 700 !important;
     color          : #e0dcff !important;
     line-height    : 1 !important;
@@ -305,9 +240,9 @@ function injectStyles() {
     right         : 0 !important;
     transform     : translateY(-50%) !important;
     z-index       : ${CFG.Z_SIDEBAR} !important;
-    width         : 68px !important;
-    min-width     : 68px !important;
-    max-width     : 68px !important;
+    width         : 130px !important;
+    min-width     : 130px !important;
+    max-width     : 130px !important;
     visibility    : visible !important;
     display       : flex !important;
     flex-direction: column !important;
@@ -355,18 +290,20 @@ function injectStyles() {
     flex-direction: column !important;
     align-items   : center !important;
     justify-content: center !important;
-    width         : 100% !important;
-    min-height    : 34px !important;
+    width: calc(100% - 4px) !important;
+    box-sizing: border-box !important;
+    min-height    : 40px !important;
     border-radius : 7px !important;
-    font          : 700 9px/1.2 'Google Sans', system-ui, sans-serif !important;
-    color         : #fff !important;
+    font          : 700 10px/1.2 'Google Sans', system-ui, sans-serif !important;
+    color         : inherit !important;
     text-align    : center !important;
-    word-break    : break-all !important;
-    padding       : 4px 3px !important;
+    word-break    : normal !important;
+    white-space   : normal !important;
+    overflow-wrap : break-word !important;
+    padding       : 6px 5px !important;
     cursor        : pointer !important;
     pointer-events: all !important;
     user-select   : none !important;
-    text-shadow   : 0 1px 4px rgba(0,0,0,.6) !important;
     box-shadow    : inset 0 1px 0 rgba(255,255,255,.18) !important;
     letter-spacing: .04em !important;
     transition    : transform .13s, filter .13s, box-shadow .16s !important;
@@ -473,32 +410,45 @@ function injectStyles() {
      ║  COLOR PICKER                               ║
      ╚═════════════════════════════════════════════╝ */
   #gpn6-picker {
-    position      : fixed !important;
-    display       : flex !important;
-    gap           : 8px !important;
-    padding       : 10px 13px !important;
-    background    : rgba(14,12,22,.97) !important;
-    border-radius : 12px !important;
-    border        : 1px solid rgba(139,128,249,.32) !important;
-    box-shadow    : 0 6px 30px rgba(0,0,0,.65) !important;
-    z-index       : ${CFG.Z_PICKER} !important;
-    pointer-events: all !important;
-    animation     : gpn6-popin .14s ease !important;
+    position        : fixed !important;
+    display         : grid !important;
+    grid-template-columns: repeat(7, 28px) !important;
+    gap             : 8px !important;
+    padding         : 14px 16px !important;
+    background      : rgba(10,9,20,.98) !important;
+    border-radius   : 16px !important;
+    border          : 1px solid rgba(139,128,249,.28) !important;
+    box-shadow      : 0 8px 40px rgba(0,0,0,.75),
+                      0 0 0 1px rgba(255,255,255,.04) inset !important;
+    z-index         : ${CFG.Z_PICKER} !important;
+    pointer-events  : all !important;
+    animation       : gpn6-popin .16s cubic-bezier(.34,1.56,.64,1) !important;
+  }
+  #gpn6-picker-label {
+    grid-column    : 1 / -1 !important;
+    font           : 600 9px/.9 'Google Sans', system-ui, sans-serif !important;
+    letter-spacing : .14em !important;
+    text-transform : uppercase !important;
+    color          : rgba(255,255,255,.28) !important;
+    margin-bottom  : 2px !important;
+    user-select    : none !important;
   }
   .gpn6-swatch {
-    width         : 26px !important;
-    height        : 26px !important;
+    width         : 28px !important;
+    height        : 28px !important;
     border-radius : 50% !important;
     cursor        : pointer !important;
-    border        : 2px solid transparent !important;
+    border        : 2.5px solid transparent !important;
     pointer-events: all !important;
     flex-shrink   : 0 !important;
-    transition    : transform .13s, border-color .13s, box-shadow .13s !important;
+    transition    : transform .15s cubic-bezier(.34,1.56,.64,1), border-color .13s, box-shadow .13s !important;
+    box-shadow    : 0 2px 6px rgba(0,0,0,.4) !important;
   }
   .gpn6-swatch:hover {
-    transform   : scale(1.32) !important;
-    border-color: rgba(255,255,255,.85) !important;
-    box-shadow  : 0 0 8px currentColor !important;
+    transform   : scale(1.35) !important;
+    border-color: rgba(255,255,255,.90) !important;
+    box-shadow  : 0 0 12px color-mix(in srgb, currentColor 80%, transparent),
+                  0 3px 10px rgba(0,0,0,.5) !important;
   }
 
   /* ╔═════════════════════════════════════════════╗
@@ -511,64 +461,153 @@ function injectStyles() {
     display        : flex !important;
     align-items    : center !important;
     justify-content: center !important;
-    background     : rgba(0,0,0,.58) !important;
-    backdrop-filter: blur(6px) !important;
-    -webkit-backdrop-filter: blur(6px) !important;
+    background     : rgba(0,0,0,.65) !important;
+    backdrop-filter: blur(10px) saturate(120%) !important;
+    -webkit-backdrop-filter: blur(10px) saturate(120%) !important;
     pointer-events : all !important;
-    animation      : gpn6-fadein .17s ease !important;
+    animation      : gpn6-fadein .2s ease !important;
     font-family    : 'Google Sans', system-ui, sans-serif !important;
   }
   #gpn6-modal {
-    background    : #12121e !important;
-    border-radius : 14px !important;
-    padding       : 26px 28px 22px !important;
-    width         : 295px !important;
-    box-shadow    : 0 14px 52px rgba(0,0,0,.75) !important;
+    position      : relative !important;
+    background    : linear-gradient(155deg, #16152a 0%, #0f0e1e 60%, #12101f 100%) !important;
+    border-radius : 20px !important;
+    padding       : 0 !important;
+    width         : 360px !important;
+    box-shadow    : 0 24px 80px rgba(0,0,0,.80),
+                    0 0 0 1px rgba(255,255,255,.07) inset !important;
     display       : flex !important;
     flex-direction: column !important;
-    gap           : 13px !important;
+    overflow      : hidden !important;
     pointer-events: all !important;
+    animation     : gpn6-modalin .22s cubic-bezier(.34,1.56,.64,1) !important;
+  }
+
+  #gpn6-modal-body {
+    padding        : 24px 26px 22px !important;
+    display        : flex !important;
+    flex-direction : column !important;
+    gap            : 18px !important;
+  }
+
+  /* Header row: icon + title */
+  #gpn6-modal-header {
+    display    : flex !important;
+    align-items: center !important;
+    gap        : 10px !important;
+  }
+  #gpn6-modal-icon {
+    width          : 36px !important;
+    height         : 36px !important;
+    border-radius  : 10px !important;
+    background     : var(--gpn6-accent-dim, rgba(139,128,249,.18)) !important;
+    display        : flex !important;
+    align-items    : center !important;
+    justify-content: center !important;
+    font-size      : 18px !important;
+    flex-shrink    : 0 !important;
+  }
+  #gpn6-modal-titles {
+    display       : flex !important;
+    flex-direction: column !important;
+    gap           : 2px !important;
   }
   #gpn6-modal-title {
     font  : 700 15px/1.2 'Google Sans', system-ui, sans-serif !important;
-    color : #dde0f8 !important;
+    color : #e8eaff !important;
+    margin: 0 !important;
   }
   #gpn6-modal-sub {
     font-size  : 11px !important;
-    color      : rgba(255,255,255,.36) !important;
-    margin-top : -8px !important;
+    color      : rgba(255,255,255,.32) !important;
+    margin     : 0 !important;
+    line-height: 1.4 !important;
+  }
+
+  /* Input wrapper with floating char counter */
+  #gpn6-modal-input-wrap {
+    position: relative !important;
   }
   #gpn6-modal-input {
-    background    : #1c1c2e !important;
-    border-radius : 8px !important;
-    border        : 1.5px solid rgba(255,255,255,.14) !important;
+    background    : rgba(255,255,255,.055) !important;
+    border-radius : 11px !important;
+    border        : 1.5px solid rgba(255,255,255,.10) !important;
     color         : #fff !important;
-    padding       : 9px 12px !important;
-    font          : 14px 'Google Sans', system-ui, sans-serif !important;
+    padding       : 12px 46px 12px 14px !important;
+    font          : 14px/1.4 'Google Sans', system-ui, sans-serif !important;
     outline       : none !important;
     width         : 100% !important;
     box-sizing    : border-box !important;
     pointer-events: all !important;
-    transition    : border-color .15s !important;
+    transition    : border-color .18s, background .18s, box-shadow .18s !important;
+    letter-spacing: .01em !important;
   }
-  #gpn6-modal-input:focus { border-color: rgba(139,128,249,.70) !important; }
+  #gpn6-modal-input::placeholder {
+    color: rgba(255,255,255,.22) !important;
+  }
+  #gpn6-modal-input:focus {
+    border-color: var(--gpn6-accent, rgba(139,128,249,.80)) !important;
+    background  : rgba(255,255,255,.08) !important;
+    box-shadow  : 0 0 0 3px var(--gpn6-accent-glow, rgba(139,128,249,.15)) !important;
+  }
+  #gpn6-modal-counter {
+    position   : absolute !important;
+    right      : 12px !important;
+    top        : 50% !important;
+    transform  : translateY(-50%) !important;
+    font       : 600 10px/1 'Google Sans', system-ui, sans-serif !important;
+    color      : rgba(255,255,255,.25) !important;
+    pointer-events: none !important;
+    transition : color .15s !important;
+    user-select: none !important;
+  }
+  #gpn6-modal-counter.gpn6-counter-warn {
+    color: #FFEB3B !important;
+  }
+  #gpn6-modal-counter.gpn6-counter-full {
+    color: #FF5252 !important;
+  }
+
+  /* Button row */
   #gpn6-modal-row {
     display        : flex !important;
-    gap            : 8px !important;
-    justify-content: flex-end !important;
+    gap            : 9px !important;
+    justify-content: stretch !important;
   }
   .gpn6-mbtn {
-    padding      : 7px 18px !important;
-    border-radius: 7px !important;
-    border       : none !important;
-    font         : 600 13px 'Google Sans', system-ui, sans-serif !important;
-    cursor       : pointer !important;
-    pointer-events: all !important;
-    transition   : filter .13s, transform .11s !important;
+    flex           : 1 !important;
+    padding        : 10px 18px !important;
+    border-radius  : 10px !important;
+    border         : none !important;
+    font           : 600 13px/1 'Google Sans', system-ui, sans-serif !important;
+    cursor         : pointer !important;
+    pointer-events : all !important;
+    transition     : filter .13s, transform .12s, box-shadow .13s !important;
+    letter-spacing : .02em !important;
   }
-  .gpn6-mbtn:hover { filter: brightness(1.16) !important; transform: translateY(-1px) !important; }
-  .gpn6-mbtn.cancel { background: #252538 !important; color: #999 !important; }
-  .gpn6-mbtn.ok     { color: #fff !important; }
+  .gpn6-mbtn:hover {
+    filter   : brightness(1.12) !important;
+    transform: translateY(-1px) !important;
+  }
+  .gpn6-mbtn:active { transform: scale(.97) !important; }
+  .gpn6-mbtn.cancel {
+    background: rgba(255,255,255,.07) !important;
+    color     : rgba(255,255,255,.50) !important;
+    border    : 1px solid rgba(255,255,255,.09) !important;
+  }
+  .gpn6-mbtn.cancel:hover {
+    background: rgba(255,255,255,.11) !important;
+    color     : rgba(255,255,255,.70) !important;
+  }
+  .gpn6-mbtn.ok {
+    color     : #fff !important;
+    box-shadow: 0 4px 16px rgba(0,0,0,.35) !important;
+  }
+
+  @keyframes gpn6-modalin {
+    from { opacity:0; transform: scale(.90) translateY(12px); }
+    to   { opacity:1; transform: scale(1)   translateY(0); }
+  }
 
   /* ╔═════════════════════════════════════════════╗
      ║  FLASH ON TELEPORT                          ║
@@ -595,17 +634,6 @@ function injectStyles() {
 
 /* ══════════════════════════════════════════════════════════════════════
    FIND THE RESPONSE CURRENTLY IN THE VIEWPORT
-   ──────────────────────────────────────────────────────────────────────
-   Instead of blindly grabbing the last element in the DOM, we score
-   every candidate by how many pixels of it are visible right now and
-   return the winner — i.e. whatever the user is actually looking at.
-
-   Scoring: visibleHeight = overlap between element rect and viewport.
-   Tie-break: element that appears later in the DOM wins (most recent
-   fully-visible block when multiple fill the screen equally).
-
-   Falls back to the DOM-last element only when nothing is visible at
-   all (e.g. the page hasn't scrolled yet and the viewport is empty).
    ══════════════════════════════════════════════════════════════════════ */
 function findViewportResponse() {
   const strats = [
@@ -616,7 +644,6 @@ function findViewportResponse() {
     () => $$('[class*="response-container"],[class*="model-turn"],[class*="chat-turn"]'),
   ];
 
-  // Collect all candidates from the first strategy that returns anything
   let candidates = [];
   for (const fn of strats) {
     const list = fn();
@@ -629,7 +656,6 @@ function findViewportResponse() {
   }
 
   const vpBottom = window.innerHeight;
-
   let best      = null;
   let bestScore = -1;
 
@@ -637,7 +663,7 @@ function findViewportResponse() {
     const r      = el.getBoundingClientRect();
     const visTop = Math.max(r.top,    0);
     const visBtm = Math.min(r.bottom, vpBottom);
-    const score  = Math.max(0, visBtm - visTop);   // px overlap with viewport
+    const score  = Math.max(0, visBtm - visTop);
 
     if (score > bestScore) {
       bestScore = score;
@@ -645,7 +671,6 @@ function findViewportResponse() {
     }
   });
 
-  // Nothing on screen at all — fall back to DOM-last element
   if (bestScore <= 0) {
     L.warn('No response in viewport — falling back to last element.');
     return candidates[candidates.length - 1];
@@ -666,16 +691,26 @@ function ensureSidebar() {
   document.body.appendChild(sb);
 }
 
+function getContrastTextColor(hex) {
+  hex = hex.replace('#', '');
+
+  const r = parseInt(hex.substring(0, 2), 16);
+  const g = parseInt(hex.substring(2, 4), 16);
+  const b = parseInt(hex.substring(4, 6), 16);
+
+  const brightness = (r * 299 + g * 587 + b * 114) / 1000;
+
+  return brightness > 155 ? '#000000' : '#FFFFFF';
+}
+
 function renderSidebar() {
   const sb = $('#gpn6-sidebar');
   if (!sb) return;
-  // Safe DOM clear — no innerHTML, Trusted Types compliant
   while (sb.firstChild) sb.removeChild(sb.firstChild);
 
   if (!S.pins.length) { sb.classList.add('gpn6-empty'); return; }
   sb.classList.remove('gpn6-empty');
 
-  // ── Sync button (above the header) ──────────────────────────────────
   const syncBtn = document.createElement('button');
   syncBtn.id        = 'gpn6-sync-btn';
   syncBtn.type      = 'button';
@@ -693,21 +728,12 @@ function renderSidebar() {
   hdr.textContent = '📍 PINS';
   sb.appendChild(hdr);
 
-  // ── Conversational-order sort ──────────────────────────────────────
-  // Priority 1: if both pins have live elements in the DOM, use
-  //   compareDocumentPosition — the browser's own source-of-truth for
-  //   which node physically appears first in the document tree.
-  // Priority 2: if one or both are orphaned (element not in DOM),
-  //   fall back to the saved scrollY offset.
-  // S.pins itself is NOT mutated — storage order stays chronological.
   const sorted = S.pins.slice().sort((a, b) => {
     const elA = document.querySelector('[data-gpn6-id="' + a.id + '"]');
     const elB = document.querySelector('[data-gpn6-id="' + b.id + '"]');
     if (elA && elB) {
-      // DOCUMENT_POSITION_FOLLOWING (4) means elB comes after elA → a first
       return elA.compareDocumentPosition(elB) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
     }
-    // At least one orphan — use saved scroll offset
     return a.scrollY - b.scrollY;
   });
 
@@ -715,9 +741,14 @@ function renderSidebar() {
     const tile = document.createElement('div');
     tile.className = 'gpn6-tile';
     tile.style.background = pin.color;
+
+    const txtColor = getContrastTextColor(pin.color);
+
+    // CHANGE THIS LINE: Use setProperty to force !important
+    tile.style.setProperty('color', txtColor, 'important');
+
     tile.title = `Jump → ${pin.note}`;
 
-    // Dim tiles whose element is not currently stamped in the DOM
     const live = !!document.querySelector('[data-gpn6-id="' + pin.id + '"]');
     if (!live) tile.style.opacity = '0.45';
 
@@ -741,7 +772,6 @@ function renderSidebar() {
     sb.appendChild(tile);
   });
 
-  // ── Home button — always at the bottom of the sidebar ───────────────
   const homeBtn = document.createElement('button');
   homeBtn.id          = 'gpn6-home-btn';
   homeBtn.type        = 'button';
@@ -757,50 +787,13 @@ function renderSidebar() {
 }
 
 /* ══════════════════════════════════════════════════════════════════════
-   SYNC PINS  — Search & Rescue after page refresh
-   ══════════════════════════════════════════════════════════════════════
-
-   The problem: Gemini lazy-loads chat messages. After a refresh, old
-   DOM nodes are gone and our data-gpn6-id stamps with them. Pins whose
-   elements no longer exist fall back to scrollY and cannot flash.
-
-   The fix — three phases:
-   1. CLIMB  Scroll to window top (scrollY=0). Gemini begins rendering
-             messages from the start of the conversation.
-   2. WAIT   Poll until the page stops growing (document.body.scrollHeight
-             stabilises for two consecutive checks 600ms apart). This
-             signals that all lazy content has been injected.
-   3. MATCH  For every pin whose data-gpn6-id is absent from the DOM,
-             collect all response candidates and pick the one whose
-             absolute scrollY is closest to pin.scrollY (primary signal).
-             If two candidates tie within 150px, use textSnippet overlap
-             as a tie-breaker.
-             Re-stamp the winner with the pin's id.
-
-   After the pass, renderSidebar() refreshes tile opacity and the
-   button transitions to a green "DONE" state for 2.5 s.
-   ══════════════════════════════════════════════════════════════════════ */
-/* ══════════════════════════════════════════════════════════════════════
    FIND GEMINI'S SCROLLABLE CHAT CONTAINER
-   ══════════════════════════════════════════════════════════════════════
-   Gemini renders chat messages inside a specific overflow div — NOT
-   on window / document.body. We find it by walking up from a known
-   response element (or from the anchor) until we hit the first ancestor
-   whose computed overflow-y is "auto" or "scroll" AND has actual
-   scrollable height.
-
-   Fallback chain if no response element exists yet:
-     1. Walk up from [data-test-id="bard-text"] parent chain
-     2. Known class/tag heuristics
-     3. document.documentElement (last resort — will at least not throw)
    ══════════════════════════════════════════════════════════════════════ */
 function findScrollContainer() {
-  // Try to start from a rendered response element — most reliable
   const seedStrats = [
     () => document.querySelector('[data-test-id="response-container"],[data-test-id="model-response"]'),
     () => document.querySelector('model-response, ms-chat-turn'),
     () => document.querySelector('[class*="response-container"],[class*="model-turn"]'),
-    () => document.querySelector('[data-test-id="bard-text"]'),
   ];
 
   let seed = null;
@@ -819,7 +812,6 @@ function findScrollContainer() {
     }
   }
 
-  // Structural fallbacks
   const fallbacks = [
     'main',
     '[class*="chat-container"]',
@@ -840,52 +832,52 @@ function findScrollContainer() {
 }
 
 /* ══════════════════════════════════════════════════════════════════════
-   SYNC PINS  — Incremental climb + live scan
+   SYNC PINS  v2 — snippet-first matching
    ══════════════════════════════════════════════════════════════════════
 
-   Strategy (revised):
-   Instead of jumping to the top and waiting, we scroll the chat
-   container upward in 500px steps every 100ms. At each step we
-   immediately scan for newly rendered elements that match orphaned
-   pins. This directly mirrors how Gemini lazy-loads: content appears
-   as the scroll position climbs past it.
+   ROOT CAUSE OF THE OLD BUG
+   ─────────────────────────
+   The old sync used scrollY as the primary match signal. Two problems:
+     1. After a refresh Gemini reflows the layout, so element positions
+        shift — sometimes by thousands of pixels in long chats.
+     2. The position math was wrong: `cTop + el.getBoundingClientRect().top`
+        mixes a container-relative scrollTop with a viewport-relative rect.
+        This only works when the scroll container IS documentElement.
+   Result: closest-by-distance often picked the completely wrong element.
 
-   CLIMB LOOP  (setInterval, 100ms)
-   ─────────────────────────────────────────────────────────────────────
-   • Subtract 500px from container.scrollTop each tick.
-   • After scrolling, call tryScanStep() to re-stamp any newly visible
-     orphaned pins.
-   • Stop when: scrollTop reaches 0, OR all orphaned pins are resolved.
+   NEW MATCHING STRATEGY  (three-tier cascade)
+   ────────────────────────────────────────────
+   Tier 1 — TEXT SNIPPET (primary, most reliable)
+     Each pin stores the first 80 chars of the response's textContent.
+     Score = what fraction of the pin snippet appears verbatim inside
+     the candidate's text. Score ≥ 0.80 → confident match, accept.
 
-   MATCHING (per step)
-   ─────────────────────────────────────────────────────────────────────
-   For each unresolved pin, check every currently-rendered response
-   candidate. Accept the one whose absolute Y offset (container.scrollTop
-   + element.getBoundingClientRect().top) is within MATCH_TOL px of the
-   saved pin.scrollY. Closest match wins; claimed elements are excluded.
+   Tier 2 — PARTIAL TEXT + ORDER GUARD
+     Score ≥ 0.40 AND candidate's DOM index is within ±3 of the pin's
+     saved index in S.pins (a rough conversational-order proxy).
 
-   MATCH_TOL = 400px — generous enough for layout reflow across screen
-   sizes, tight enough to avoid cross-pin mismatches in dense chats.
+   Tier 3 — POSITION FALLBACK (last resort, old pins without snippets)
+     Closest by el.offsetTop (container-relative, drift-free), only
+     accepted if within POSITION_TOL px.
    ══════════════════════════════════════════════════════════════════════ */
 async function syncPins(btnEl) {
   if (S.syncing) return;
   S.syncing = true;
 
-  const STEP_PX  = 500;   // px scrolled per tick
-  const TICK_MS  = 100;   // ms between ticks
-  const MATCH_TOL = 400;  // px tolerance for scrollY matching
+  const STEP_PX      = 500;
+  const TICK_MS      = 100;
+  const POSITION_TOL = 800;
+  const SNIPPET_MIN  = 0.80;
+  const SNIPPET_PART = 0.40;
+  const ORDER_SLACK  = 3;
 
-  // ── UI: enter syncing state ──────────────────────────────────────────
   function setLabel(txt) { if (btnEl) btnEl.textContent = txt; }
   if (btnEl) { btnEl.disabled = true; btnEl.classList.add('gpn6-syncing'); }
   setLabel('⟳ FINDING…');
 
-  // ── Locate the scrollable container ─────────────────────────────────
   const container = findScrollContainer();
   L.log('Sync using container:', container.tagName, '| scrollHeight:', container.scrollHeight);
 
-  // ── Build the set of pins that still need re-linking ─────────────────
-  // (pins whose data-gpn6-id attribute is absent from the live DOM)
   const orphans = new Set(
     S.pins
       .filter(p => !document.querySelector('[data-gpn6-id="' + p.id + '"]'))
@@ -895,7 +887,6 @@ async function syncPins(btnEl) {
   L.log('Orphaned pins to rescue:', orphans.size, '/', S.pins.length);
 
   if (orphans.size === 0) {
-    // Nothing to do — all pins already live
     finishSync(0, btnEl);
     return;
   }
@@ -903,7 +894,6 @@ async function syncPins(btnEl) {
   let relinked = 0;
   setLabel('⟳ CLIMBING…');
 
-  /* ── Core response selectors (same chain as findViewportResponse) ── */
   const RESP_SELS = [
     '[data-test-id="response-container"],[data-test-id="model-response"]',
     'model-response,ms-chat-turn',
@@ -917,99 +907,99 @@ async function syncPins(btnEl) {
     return [];
   }
 
-  /* ── Per-tick scan — two-stage pipeline ────────────────────────────
-     Stage 1 (STAMP): For each orphan, find the best-matching candidate
-       within MATCH_TOL and stamp data-gpn6-id on it. Move the pin from
-       `orphans` → `pending` (Map: pin.id → stamped element).
-       We do NOT count it as "found" yet.
+  /* ── Text normaliser ── */
+  function normalise(el) {
+    return (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 300);
+  }
 
-     Stage 2 (GRADUATE): For each pending pin, check whether the
-       container has scrolled far enough to physically pass over the
-       stamped element — i.e. container.scrollTop <= el.offsetTop.
-       Only then is the pin considered fully re-linked and removed from
-       `pending`. This guarantees Gemini has rendered the element at its
-       correct position before we stop climbing.
-     ────────────────────────────────────────────────────────────────── */
+  /* ── Snippet overlap score [0..1] ── */
+  function snippetScore(pinSnippet, candidateText) {
+    if (!pinSnippet || pinSnippet.length < 8) return 0;
+    const needle   = pinSnippet.toLowerCase();
+    const haystack = candidateText;
+    if (haystack.includes(needle)) return 1;
+    // Find longest run of needle that appears anywhere in haystack
+    let matched = 0;
+    for (let i = 0; i <= haystack.length - 1; i++) {
+      let j = 0;
+      while (j < needle.length && i + j < haystack.length && haystack[i + j] === needle[j]) j++;
+      if (j > matched) { matched = j; }
+      if (matched === needle.length) break;
+    }
+    return matched / needle.length;
+  }
 
-  // pending: Map< pin.id → stamped DOM element >
-  const pending = new Map();
+  /* ── Three-tier matcher ── */
+  const claimedEls = new Set();
+
+  function findBestMatch(pin, allCandidates) {
+    const pinSnippet = (pin.snippet || '').toLowerCase();
+    const pinIdx     = S.pins.indexOf(pin);
+
+    let tier1Best = null, tier1Score = 0;
+    let tier2Best = null, tier2Score = 0;
+    let tier3Best = null, tier3Dist  = Infinity;
+
+    allCandidates.forEach((el, candidateIdx) => {
+      if (el.hasAttribute('data-gpn6-id')) return;
+      if (claimedEls.has(el))             return;
+
+      const text  = normalise(el);
+      const score = snippetScore(pinSnippet, text);
+
+      if (score >= SNIPPET_MIN) {
+        if (score > tier1Score) { tier1Score = score; tier1Best = el; }
+        return;
+      }
+      if (score >= SNIPPET_PART) {
+        const orderOk = Math.abs(candidateIdx - pinIdx) <= ORDER_SLACK;
+        if (orderOk && score > tier2Score) { tier2Score = score; tier2Best = el; }
+        return;
+      }
+      // Tier 3: use offsetTop — container-relative, immune to viewport drift
+      const dist = Math.abs(el.offsetTop - pin.scrollY);
+      if (dist < tier3Dist) { tier3Dist = dist; tier3Best = el; }
+    });
+
+    if (tier1Best) { L.log(`[T1] "${pin.note}" score=${tier1Score.toFixed(2)}`); return tier1Best; }
+    if (tier2Best) { L.log(`[T2] "${pin.note}" score=${tier2Score.toFixed(2)}`); return tier2Best; }
+    if (tier3Best && tier3Dist <= POSITION_TOL) {
+      L.warn(`[T3] "${pin.note}" dist=${Math.round(tier3Dist)}px`);
+      return tier3Best;
+    }
+    return null;
+  }
 
   function tryScanStep() {
     const candidates = getAllCandidates();
-    const cTop = container.scrollTop;
+    S.pins.forEach(pin => {
+      if (!orphans.has(pin.id)) return;
+      const match = findBestMatch(pin, candidates);
+      if (!match) return;
 
-    // Stage 1: stamp newly discoverable orphans
-    if (orphans.size > 0) {
-      S.pins.forEach(pin => {
-        if (!orphans.has(pin.id)) return;
-
-        let best = null, bestDist = Infinity;
-        candidates.forEach(el => {
-          if (el.hasAttribute('data-gpn6-id')) return;  // already claimed
-          const absY = cTop + el.getBoundingClientRect().top;
-          const dist = Math.abs(absY - pin.scrollY);
-          if (dist < bestDist) { bestDist = dist; best = el; }
-        });
-
-        if (best && bestDist <= MATCH_TOL) {
-          best.setAttribute('data-gpn6-id', pin.id);
-          pin.scrollY = Math.round(cTop + best.getBoundingClientRect().top - 100);
-          orphans.delete(pin.id);
-          pending.set(pin.id, best);
-          L.log('Stamped "' + pin.note + '" — waiting to scroll past (dist=' + Math.round(bestDist) + 'px)');
-        }
-      });
-    }
-
-    // Stage 2: graduate pending pins whose element has been scrolled past
-    pending.forEach((el, id) => {
-      // offsetTop is the element's top relative to its offsetParent,
-      // which inside the scroll container equals its position in the
-      // scrollable content area — directly comparable to scrollTop.
-      const elOffsetTop = el.offsetTop;
-      if (cTop <= elOffsetTop) {
-        pending.delete(id);
-        relinked++;
-        L.log('Graduated pin id=' + id + ' (scrollTop=' + Math.round(cTop) + ' <= offsetTop=' + Math.round(elOffsetTop) + ')');
-      }
+      match.setAttribute('data-gpn6-id', pin.id);
+      claimedEls.add(match);
+      orphans.delete(pin.id);
+      relinked++;
+      // Update scrollY to offsetTop — drift-free, correct for teleport
+      pin.scrollY = match.offsetTop;
+      L.log(`Stamped "${pin.note}" offsetTop=${match.offsetTop}`);
     });
   }
 
-  function allResolved() {
-    return orphans.size === 0 && pending.size === 0;
-  }
-
-  /* ── Climb loop ─────────────────────────────────────────────────────────
-     Three-phase recursive tick chain:
-
-     PHASE A — CLIMBING  (scrollTop > 0)
-       Scroll up STEP_PX per tick. After each scroll, yield 80ms for
-       Gemini's lazy-loader, then call tryScanStep(). Keep going until
-       scrollTop reaches 0 OR all pins are graduated.
-
-     PHASE B — DWELL AT TOP  (scrollTop == 0, pins still pending)
-       Hold at the top and keep scanning every DWELL_TICK ms.
-       Gemini may still be injecting older elements into the DOM.
-
-     Stop conditions (checked every tick):
-       • allResolved() — all pins stamped AND scrolled past
-       • SAFETY_MS exceeded — give up on truly missing pins
-     ──────────────────────────────────────────────────────────────────── */
-  const SAFETY_MS  = 20000;
-  const DWELL_TICK = 250;
+  const SAFETY_MS  = 25000;
+  const DWELL_TICK = 300;
   const startTime  = Date.now();
   let atTopPhase   = false;
 
   await new Promise(resolve => {
     function tick() {
       if (Date.now() - startTime > SAFETY_MS) {
-        if (!allResolved())
-          L.warn('Sync timeout. orphans=' + orphans.size + ' pending=' + pending.size);
+        if (orphans.size > 0) L.warn('Sync timeout. orphans left=' + orphans.size);
         resolve();
         return;
       }
-
-      if (allResolved()) { resolve(); return; }
+      if (orphans.size === 0) { resolve(); return; }
 
       if (container.scrollTop > 0) {
         atTopPhase = false;
@@ -1019,35 +1009,30 @@ async function syncPins(btnEl) {
           setLabel('⟳ ' + relinked + '/' + S.pins.length);
           setTimeout(tick, TICK_MS);
         }, 80);
-
       } else {
         if (!atTopPhase) {
           atTopPhase = true;
-          L.log('At top — dwelling. orphans=' + orphans.size + ' pending=' + pending.size);
+          L.log('At top — dwelling. orphans=' + orphans.size);
         }
         tryScanStep();
         setLabel('⟳ ' + relinked + '/' + S.pins.length + ' …');
         setTimeout(tick, DWELL_TICK);
       }
     }
-
     tick();
   });
 
-  // Persist updated scrollY values for all re-linked pins
   if (relinked > 0) DB.savePins(S.cid, S.pins);
 
-  // ── Auto-return: scroll back to the bottom of the conversation ───────
   setLabel('⟳ RETURNING…');
   container.scrollTop = container.scrollHeight;
-  // Small pause so the user sees the container snap back before UI resets
   await pause(300);
 
   finishSync(relinked, btnEl);
 }
 
 function finishSync(relinked, btnEl) {
-  renderSidebar();  // refresh tile opacity (dimmed = still-orphaned)
+  renderSidebar();
 
   const doneBtn = $('#gpn6-sync-btn');
   if (doneBtn) {
@@ -1065,7 +1050,6 @@ function finishSync(relinked, btnEl) {
   L.log('Sync complete. Re-linked: ' + relinked + '/' + S.pins.length);
 }
 
-// Simple promise-based delay (used elsewhere)
 function pause(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -1086,7 +1070,7 @@ function teleport(pin) {
 function flash(el, color) {
   el.style.setProperty('--gpn6-c', color);
   el.classList.remove('gpn6-flashing');
-  void el.offsetWidth; // reflow to restart animation
+  void el.offsetWidth;
   el.classList.add('gpn6-flashing');
   setTimeout(() => el.classList.remove('gpn6-flashing'), CFG.FLASH_MS + 400);
 }
@@ -1099,10 +1083,17 @@ function showPicker(anchorEl, cb) {
   const p = document.createElement('div');
   p.id = 'gpn6-picker';
 
+  // Small label above the swatches
+  const lbl = document.createElement('div');
+  lbl.id          = 'gpn6-picker-label';
+  lbl.textContent = 'Choose a color';
+  p.appendChild(lbl);
+
   CFG.COLORS.forEach(c => {
     const sw = document.createElement('div');
     sw.className = 'gpn6-swatch';
-    sw.style.cssText = `background:${c}; color:${c};`;
+    sw.style.background = c;
+    sw.style.color = c;
     sw.title = c;
     sw.addEventListener('mousedown', e => {
       e.stopPropagation(); e.preventDefault();
@@ -1112,10 +1103,12 @@ function showPicker(anchorEl, cb) {
     p.appendChild(sw);
   });
 
-  // Position below the button (it's in the header, so always room below)
+  // Position the picker ABOVE the floating button
   const r  = anchorEl.getBoundingClientRect();
-  const px = Math.max(8, Math.min(r.left, window.innerWidth - 230));
-  const py = r.bottom + 8;
+  // With 14 swatches in a 7-col grid the picker is ~260px wide
+  const pickerW = 268;
+  const px = Math.max(8, Math.min(r.left + r.width / 2 - pickerW / 2, window.innerWidth - pickerW - 8));
+  const py = r.top - 110;  // above the button
   p.style.cssText = `top:${py}px; left:${px}px;`;
   document.body.appendChild(p);
 
@@ -1136,41 +1129,83 @@ function closePicker() {
 
 /* ══════════════════════════════════════════════════════════════════════
    NOTE / LABEL MODAL
-   All elements built with createElement + textContent — no innerHTML
-   anywhere, fully Trusted Types compliant.
    ══════════════════════════════════════════════════════════════════════ */
 function showNoteModal(color, cb) {
   closeModal();
 
-  // ── Overlay (full-screen backdrop) ──────────────────────────────────
+  // Derive a dimmed tint and glow from the chosen color for CSS vars
   const ov = document.createElement('div');
   ov.id = 'gpn6-overlay';
 
-  // ── Modal card ───────────────────────────────────────────────────────
   const modal = document.createElement('div');
   modal.id = 'gpn6-modal';
+  // Pass color as CSS variables for input focus ring etc.
+  modal.style.setProperty('--gpn6-accent',      color);
+  modal.style.setProperty('--gpn6-accent-dim',  color.replace(/^#/, 'rgba(') + '29)' /* ~16% */);
   modal.style.border = `2px solid ${color}`;
 
-  // Title
+  // ── Body wrapper ──────────────────────────────────────────────────
+  const body = document.createElement('div');
+  body.id = 'gpn6-modal-body';
+
+  // ── Header: icon + titles ─────────────────────────────────────────
+  const header = document.createElement('div');
+  header.id = 'gpn6-modal-header';
+
+  const icon = document.createElement('div');
+  icon.id = 'gpn6-modal-icon';
+  icon.style.background = `${color}2a`;  // color at ~16% opacity
+  icon.textContent = '📍';
+
+  const titles = document.createElement('div');
+  titles.id = 'gpn6-modal-titles';
+
   const title = document.createElement('div');
   title.id          = 'gpn6-modal-title';
-  title.textContent = '📍 Label this pin';
+  title.textContent = 'Label this pin';
 
-  // Subtitle
   const sub = document.createElement('div');
   sub.id          = 'gpn6-modal-sub';
-  sub.textContent = `Max ${CFG.MAX_NOTE} chars — e.g. "BUG:1" or "TODO"`;
+  sub.textContent = `Up to ${CFG.MAX_NOTE} characters`;
 
-  // Text input
+  titles.appendChild(title);
+  titles.appendChild(sub);
+  header.appendChild(icon);
+  header.appendChild(titles);
+
+  // ── Input + live char counter ─────────────────────────────────────
+  const wrap = document.createElement('div');
+  wrap.id = 'gpn6-modal-input-wrap';
+
   const inp = document.createElement('input');
-  inp.id          = 'gpn6-inp';
-  inp.type        = 'text';
-  inp.maxLength   = CFG.MAX_NOTE;
-  inp.placeholder = 'NOTE:1';
+  inp.id           = 'gpn6-modal-input';
+  inp.type         = 'text';
+  inp.maxLength    = CFG.MAX_NOTE;
+  inp.placeholder  = 'e.g. "Key insight" or "TODO"';
   inp.autocomplete = 'off';
-  inp.spellcheck  = false;
+  inp.spellcheck   = false;
 
-  // Button row
+  // Apply accent color to focus ring via inline var (already set on modal)
+  inp.style.setProperty('--gpn6-accent', color);
+
+  const counter = document.createElement('div');
+  counter.id          = 'gpn6-modal-counter';
+  counter.textContent = `0/${CFG.MAX_NOTE}`;
+
+  inp.addEventListener('input', () => {
+    const len = inp.value.length;
+    counter.textContent = `${len}/${CFG.MAX_NOTE}`;
+    counter.className = len >= CFG.MAX_NOTE
+      ? 'gpn6-counter-full'
+      : len >= CFG.MAX_NOTE * 0.75
+        ? 'gpn6-counter-warn'
+        : '';
+  }, false);
+
+  wrap.appendChild(inp);
+  wrap.appendChild(counter);
+
+  // ── Buttons ───────────────────────────────────────────────────────
   const row = document.createElement('div');
   row.id = 'gpn6-modal-row';
 
@@ -1181,26 +1216,32 @@ function showNoteModal(color, cb) {
   can.textContent = 'Cancel';
 
   const ok = document.createElement('button');
-  ok.id                    = 'gpn6-ok';
-  ok.type                  = 'button';
-  ok.className             = 'gpn6-mbtn ok';
-  ok.textContent           = 'Pin it ✓';
-  ok.style.background      = color;
+  ok.id              = 'gpn6-ok';
+  ok.type            = 'button';
+  ok.className       = 'gpn6-mbtn ok';
+  ok.textContent     = 'Pin it ✓';
+  ok.style.background = color;
 
-  // Assemble
   row.appendChild(can);
   row.appendChild(ok);
-  modal.appendChild(title);
-  modal.appendChild(sub);
-  modal.appendChild(inp);
-  modal.appendChild(row);
+
+  // ── Assemble ──────────────────────────────────────────────────────
+  body.appendChild(header);
+  body.appendChild(wrap);
+  body.appendChild(row);
+  modal.appendChild(body);
   ov.appendChild(modal);
   document.body.appendChild(ov);
 
-  // ── Commit logic ─────────────────────────────────────────────────────
+  // ── Commit logic ──────────────────────────────────────────────────
   const commit = () => {
     const v = inp.value.trim();
-    if (!v) { inp.style.borderColor = '#FF5252'; inp.focus(); return; }
+    if (!v) {
+      inp.style.borderColor = '#FF5252';
+      inp.style.boxShadow   = '0 0 0 3px rgba(255,82,82,.20)';
+      inp.focus();
+      return;
+    }
     closeModal();
     cb(v);
   };
@@ -1209,7 +1250,6 @@ function showNoteModal(color, cb) {
   can.addEventListener('mousedown', e => { e.stopPropagation(); e.preventDefault(); closeModal(); });
   ov .addEventListener('mousedown', e => { if (e.target === ov) closeModal(); });
 
-  // Capture all keystrokes so Gemini doesn't swallow them
   ['keydown', 'keyup', 'keypress'].forEach(ev =>
     inp.addEventListener(ev, e => {
       e.stopImmediatePropagation();
@@ -1247,7 +1287,6 @@ function commitPin(el, color, note) {
   const id = uid();
   el.setAttribute('data-gpn6-id', id);
 
-  // Capture a short text snippet for secondary matching after re-renders
   const rawText   = (el.textContent || '').replace(/\s+/g, ' ').trim();
   const snippet   = rawText.slice(0, 80);
 
@@ -1256,8 +1295,10 @@ function commitPin(el, color, note) {
     color,
     note,
     snippet,
-    // Absolute page offset — primary key for re-linking after refresh
-    scrollY: Math.round(window.scrollY + el.getBoundingClientRect().top - 100),
+    // offsetTop is container-relative and drift-free across refreshes.
+    // teleport() uses scrollIntoView when the element is live, so this
+    // value is only needed as a fallback and for sync matching.
+    scrollY: el.offsetTop,
   };
 
   S.pins.push(pin);
@@ -1320,8 +1361,8 @@ function watchSPA() {
    INIT
    ══════════════════════════════════════════════════════════════════════ */
 function init() {
-  L.log('══ Gemini Pin Navigator v6 — Header Anchor Edition ══');
-  L.log('Button anchors to: [data-test-id="bard-text"] (Gemini logo span)');
+  L.log('══ Gemini Pin Navigator v6.1 — Floating Button Edition ══');
+  L.log('Button is fixed-position (bottom-right) — no HTML anchor needed.');
 
   injectStyles();
   ensureSidebar();
@@ -1330,9 +1371,9 @@ function init() {
   L.log('Conversation:', S.cid);
 
   watchSPA();
-  startObserver(); // starts watching immediately so it catches the header render
+  startObserver();
 
-  // Give Gemini time to render the header before first injection attempt
+  // Shorter delay now — no need to wait for any specific element to render
   setTimeout(() => {
     mountBtn();
     loadPins();
